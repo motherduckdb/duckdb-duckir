@@ -26,9 +26,10 @@ static unique_ptr<FunctionData> VSSSyncIndexBind(ClientContext &context, TableFu
                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<VSSSyncIndexBindData>();
 	result->index_name = input.inputs[0].GetValue<string>();
-	const auto &catalog = input.named_parameters.at("catalog");
-	if (!catalog.IsNull()) {
-		result->catalog = catalog.GetValue<string>();
+	// Absent when the call is deserialized from a plan bound without it, which does not fill in defaults
+	auto catalog = input.named_parameters.find("catalog");
+	if (catalog != input.named_parameters.end() && !catalog->second.IsNull()) {
+		result->catalog = catalog->second.GetValue<string>();
 	}
 	names.emplace_back("index_name");
 	return_types.push_back(LogicalType::VARCHAR);

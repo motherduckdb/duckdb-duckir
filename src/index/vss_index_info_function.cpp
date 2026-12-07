@@ -123,10 +123,11 @@ static unique_ptr<FunctionData> VSSIndexInfoBind(ClientContext &context, TableFu
 		return_types.push_back(col.type);
 	}
 	auto result = make_uniq<VSSIndexInfoBindData>();
-	const auto &catalogs = input.named_parameters.at("catalogs");
-	if (!catalogs.IsNull()) {
+	// Absent when the call is deserialized from a plan bound without it, which does not fill in defaults
+	auto catalogs = input.named_parameters.find("catalogs");
+	if (catalogs != input.named_parameters.end() && !catalogs->second.IsNull()) {
 		result->filter_catalogs = true;
-		for (const auto &catalog : ListValue::GetChildren(catalogs)) {
+		for (const auto &catalog : ListValue::GetChildren(catalogs->second)) {
 			if (!catalog.IsNull()) {
 				result->catalogs.insert(Identifier(catalog.GetValue<string>()));
 			}
