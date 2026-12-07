@@ -5,6 +5,9 @@
 
 namespace duckdb {
 
+class LogicalOperator;
+struct OptimizerExtensionInput;
+
 struct VSSModule {
 public:
 	static void Register(ExtensionLoader &loader) {
@@ -18,6 +21,8 @@ public:
 		RegisterSyncIndex(loader);
 		RegisterBlobFunctions(loader);
 	}
+
+	static void OptimizeScan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
 
 private:
 	static void RegisterIndex(DatabaseInstance &ldb);

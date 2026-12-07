@@ -197,6 +197,8 @@ static void BlobArrayDistanceExecute(DataChunk &args, ExpressionState &state, Ve
 
 	auto &array_child = ArrayVector::GetChild(array_vec);
 	auto array_child_data = FlatVector::GetData<float>(array_child);
+	const auto &array_child_validity = FlatVector::Validity(array_child);
+	const bool check_array_child_validity = !array_child_validity.CannotHaveNull();
 
 	auto res_data = FlatVector::GetDataMutable<float>(result);
 
@@ -210,6 +212,14 @@ static void BlobArrayDistanceExecute(DataChunk &args, ExpressionState &state, Ve
 		if (!blob_format.validity.RowIsValid(blob_idx) || !array_format.validity.RowIsValid(array_idx)) {
 			FlatVector::SetNull(result, i, true);
 			continue;
+		}
+		if (check_array_child_validity) {
+			const auto base = array_idx * array_size;
+			for (idx_t j = 0; j < array_size; j++) {
+				if (!array_child_validity.RowIsValid(base + j)) {
+					throw InvalidInputException("array argument can not contain NULL values");
+				}
+			}
 		}
 
 		// A constant query vector is copied once per chunk.
@@ -246,6 +256,8 @@ static void ArrayBlobDistanceExecute(DataChunk &args, ExpressionState &state, Ve
 	array_vec.ToUnifiedFormat(array_format);
 	auto &array_child = ArrayVector::GetChild(array_vec);
 	auto array_child_data = FlatVector::GetData<float>(array_child);
+	const auto &array_child_validity = FlatVector::Validity(array_child);
+	const bool check_array_child_validity = !array_child_validity.CannotHaveNull();
 
 	UnifiedVectorFormat blob_format;
 	blob_vec.ToUnifiedFormat(blob_format);
@@ -263,6 +275,14 @@ static void ArrayBlobDistanceExecute(DataChunk &args, ExpressionState &state, Ve
 		if (!array_format.validity.RowIsValid(array_idx) || !blob_format.validity.RowIsValid(blob_idx)) {
 			FlatVector::SetNull(result, i, true);
 			continue;
+		}
+		if (check_array_child_validity) {
+			const auto base = array_idx * array_size;
+			for (idx_t j = 0; j < array_size; j++) {
+				if (!array_child_validity.RowIsValid(base + j)) {
+					throw InvalidInputException("array argument can not contain NULL values");
+				}
+			}
 		}
 
 		// A constant query vector is copied once per chunk.

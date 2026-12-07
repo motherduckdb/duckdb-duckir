@@ -107,6 +107,9 @@ public:
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
+		if (g_state.context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		// The cursor goes before FinishTask, after which the search can end.
 		{
 			auto search_cursor = g_state.guard->index.BeginSearchForRowGroup(

@@ -1290,10 +1290,10 @@ unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vs
 
 	switch (vss_wrapper.GetDistanceMetric()) {
 	case PDX::DistanceMetric::L2SQ:
-		distance_functions = {"array_distance", "<->"};
+		distance_functions = {"array_distance", "<->", "list_distance"};
 		break;
 	case PDX::DistanceMetric::COSINE:
-		distance_functions = {"array_cosine_distance", "<=>"};
+		distance_functions = {"array_cosine_distance", "<=>", "list_cosine_distance"};
 		break;
 	// case PDX::DistanceMetric::IP:
 	// 	distance_functions = {"array_negative_inner_product", "<#>"};
@@ -1308,13 +1308,14 @@ unique_ptr<ExpressionMatcher> VSSIndex::MakeFunctionMatcher(const VSSWrapper &vs
 	matcher->policy = SetMatcher::Policy::UNORDERED;
 
 	auto array_type = LogicalType::ARRAY(LogicalType::FLOAT, vss_wrapper.GetNumDimensions());
+	auto list_type = LogicalType::LIST(LogicalType::FLOAT);
 
 	auto lhs_matcher = make_uniq<ExpressionMatcher>();
-	lhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB}));
+	lhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB, list_type}));
 	matcher->matchers.push_back(std::move(lhs_matcher));
 
 	auto rhs_matcher = make_uniq<ExpressionMatcher>();
-	rhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB}));
+	rhs_matcher->type = make_uniq<SetTypesMatcher>(vector<LogicalType>({array_type, LogicalType::BLOB, list_type}));
 	matcher->matchers.push_back(std::move(rhs_matcher));
 
 	return std::move(matcher);

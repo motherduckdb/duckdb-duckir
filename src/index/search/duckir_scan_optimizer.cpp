@@ -6,6 +6,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -800,12 +801,29 @@ public:
 	struct IndexMatch {
 		VSSIndexPlanInfo index_info;
 		// The distance function's argument that holds the query vector.
-		optional_ptr<Expression> query_argument;
+		optional_ptr<const Expression> query_argument;
 		// When the indexed argument is a plain column: the embedding's binding as the distance function reads it, and
 		// its position in the table scan.
 		ColumnBinding embedding_binding;
 		optional_idx embedding_column_position;
 	};
+
+	// Unwraps an implicit CAST(embedding AS FLOAT[]) inserted when `<=>` or `<->` binds to the list distance
+	// functions, so index matching and query decoding see the underlying FLOAT[N] expression.
+	static const Expression &UnwrapFloatArrayToListCast(const Expression &expr) {
+		if (!BoundCastExpression::IsCast(expr)) {
+			return expr;
+		}
+		const auto &cast = expr.Cast<BoundFunctionExpression>();
+		if (!BoundCastExpression::IsTryCast(cast) && cast.GetReturnType() == LogicalType::LIST(LogicalType::FLOAT)) {
+			const auto &child = BoundCastExpression::Child(cast);
+			if (child.GetReturnType().id() == LogicalTypeId::ARRAY &&
+			    ArrayType::GetChildType(child.GetReturnType()) == LogicalType::FLOAT) {
+				return child;
+			}
+		}
+		return expr;
+	}
 
 	// Finds an index of the table `get` scans that `distance_expression` can use: a distance function of the index's
 	// metric between the indexed expression, read through the chain (ordered from the top down to `get`), and an
@@ -847,7 +865,8 @@ public:
 			// argument traced down to the table scan.
 			// Needed to support a renamed embedding column.
 			// (and every case with a projection between the distance and the scan).
-			const auto is_index_expression = [&](const Expression &argument) {
+			const auto is_index_expression = [&](const Expression &raw_argument) {
+				const auto &argument = UnwrapFloatArrayToListCast(raw_argument);
 				if (argument.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 					return index_expr->Equals(argument);
 				}
@@ -856,10 +875,12 @@ public:
 				       index_expr->Equals(BoundColumnRefExpression(argument.GetReturnType(), binding));
 			};
 
-			if (!is_query_argument(query_expr_ref.get()) || !is_index_expression(index_expr_ref)) {
+			if (!is_query_argument(UnwrapFloatArrayToListCast(query_expr_ref.get())) ||
+			    !is_index_expression(index_expr_ref)) {
 				// Swap the bindings and try again
 				std::swap(query_expr_ref, index_expr_ref);
-				if (!is_query_argument(query_expr_ref.get()) || !is_index_expression(index_expr_ref)) {
+				if (!is_query_argument(UnwrapFloatArrayToListCast(query_expr_ref.get())) ||
+				    !is_index_expression(index_expr_ref)) {
 					// Nope, not a match, we can't optimize.
 					continue;
 				}
@@ -867,9 +888,10 @@ public:
 			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
 			matched_index = make_uniq<VSSSearchGuard>(const_cast<VSSIndex &>(*index.operator->()));
 			match.index_info.oid = entry->GetIndexOid();
-			match.query_argument = query_expr_ref.get();
-			if (index_expr_ref.get().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-				match.embedding_binding = index_expr_ref.get().Cast<BoundColumnRefExpression>().Binding();
+			match.query_argument = &UnwrapFloatArrayToListCast(query_expr_ref.get());
+			const auto &unwrapped_index = UnwrapFloatArrayToListCast(index_expr_ref.get());
+			if (unwrapped_index.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+				match.embedding_binding = unwrapped_index.Cast<BoundColumnRefExpression>().Binding();
 				auto traced_binding = match.embedding_binding;
 				TryTraceToTableScan(chain, traced_binding);
 				match.embedding_column_position = traced_binding.column_index.GetIndex();
@@ -885,9 +907,12 @@ public:
 		return true;
 	}
 
-	// Copies a constant query vector (a FLOAT array, or a BLOB of our encoding) into a float array of the index's
-	// dimension. nullptr when the BLOB's dimension differs from the index's.
+	// Copies a constant query vector (a FLOAT array, a FLOAT list, or a BLOB of our encoding) into a float array of the
+	// index's dimension. nullptr when the dimension differs or any element is NULL.
 	static unsafe_unique_array<float> TryDecodeConstantQuery(const idx_t num_dimensions, const Value &query) {
+		if (query.IsNull()) {
+			return nullptr;
+		}
 		auto query_embedding = make_unsafe_uniq_array<float>(num_dimensions);
 
 		if (query.type().id() == LogicalTypeId::BLOB) {
@@ -897,10 +922,28 @@ public:
 				return nullptr;
 			}
 			DecodeBlobToFloatArray(const_data_ptr_cast(blob.data()), blob.size(), query_embedding.get());
+		} else if (query.type().id() == LogicalTypeId::LIST) {
+			// LIST path: `<=>` and `<->` bind as list_cosine_distance / list_distance
+			const auto &elements = ListValue::GetChildren(query);
+			if (elements.size() != num_dimensions) {
+				return nullptr;
+			}
+			for (idx_t i = 0; i < num_dimensions; i++) {
+				if (elements[i].IsNull()) {
+					return nullptr;
+				}
+				query_embedding[i] = elements[i].GetValue<float>();
+			}
 		} else {
 			// ARRAY path: existing logic
-			auto embedding_elements = ArrayValue::GetChildren(query);
+			const auto &embedding_elements = ArrayValue::GetChildren(query);
+			if (embedding_elements.size() != num_dimensions) {
+				return nullptr;
+			}
 			for (idx_t i = 0; i < num_dimensions; i++) {
+				if (embedding_elements[i].IsNull()) {
+					return nullptr;
+				}
 				query_embedding[i] = embedding_elements[i].GetValue<float>();
 			}
 		}
@@ -1065,7 +1108,20 @@ public:
 		return TryCollectOutputColumns(projection, match.chain, get, match.output_bindings, match.output_column_ids);
 	}
 
-	static bool TryOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	static column_binding_set_t CollectReadBindings(LogicalProjection &projection) {
+		column_binding_set_t read_bindings;
+		for (auto &expression : projection.expressions) {
+			ExpressionIterator::EnumerateExpression(expression, [&](Expression &child) {
+				if (child.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+					read_bindings.insert(child.Cast<BoundColumnRefExpression>().Binding());
+				}
+			});
+		}
+		return read_bindings;
+	}
+
+	static bool TryOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
+	                        optional_ptr<const column_binding_set_t> parent_read_bindings) {
 		auto &context = input.context;
 		// Look for a TopN operator
 		auto &op = *plan;
@@ -1087,6 +1143,9 @@ public:
 		if (!TryMatchIndexSearch(context, top_n.orders, *top_n.children.front(), is_constant, index_search_match)) {
 			return false;
 		}
+		const auto top_n_order_binding = top_n.orders[0].expression->Cast<BoundColumnRefExpression>().Binding();
+		const bool distance_is_read =
+		    !parent_read_bindings || parent_read_bindings->find(top_n_order_binding) != parent_read_bindings->end();
 		auto &projection = *index_search_match.distance_projection;
 		auto &chain = index_search_match.chain;
 		const auto chain_filters_rows = index_search_match.chain_filters_rows;
@@ -1126,9 +1185,12 @@ public:
 			projection.estimated_cardinality = top_n.estimated_cardinality;
 			projection.ResolveOperatorTypes();
 
-			// Remove the TopN operator, unless it has an OFFSET to apply.
-			if (top_n.offset == 0) {
+			// Remove the TopN only when it has no OFFSET and nothing above reads the exact distance (whose quantized
+			// index order can differ from the exact sort order).
+			if (top_n.offset == 0 && !distance_is_read) {
 				plan = std::move(top_n.children[0]);
+			} else {
+				top_n.dynamic_filter.reset();
 			}
 			return true;
 		} else {
@@ -1153,9 +1215,11 @@ public:
 			projection.estimated_cardinality = top_n.estimated_cardinality;
 			projection.ResolveOperatorTypes();
 
-			// Remove the TopN operator, unless it has an OFFSET to apply.
-			if (top_n.offset == 0) {
+			// Remove the TopN only when it has no OFFSET and nothing above reads the exact distance.
+			if (top_n.offset == 0 && !distance_is_read) {
 				plan = std::move(top_n.children[0]);
+			} else {
+				top_n.dynamic_filter.reset();
 			}
 			return true;
 		}
@@ -1406,12 +1470,22 @@ public:
 			if (argument.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 				return false;
 			}
+			const auto &type = argument.GetReturnType();
+			if (type.id() != LogicalTypeId::BLOB &&
+			    !(type.id() == LogicalTypeId::ARRAY && ArrayType::GetChildType(type) == LogicalType::FLOAT)) {
+				return false;
+			}
 			auto binding = argument.Cast<BoundColumnRefExpression>().Binding();
 			return TryTraceToTableScan(forwarding_projections, binding) &&
 			       binding.table_index == query_rows_table_index;
 		};
 		if (!TryMatchIndex(input.context, get, distance_chain, projection.expressions[key_binding.column_index],
 		                   is_query_column, match)) {
+			return false;
+		}
+		const auto &query_type = match.query_argument->GetReturnType();
+		if (query_type.id() == LogicalTypeId::ARRAY &&
+		    ArrayType::GetSize(query_type) != match.index_info.num_dimensions) {
 			return false;
 		}
 		// The query vector's and the embedding's bindings among the cross product's columns.
@@ -1457,25 +1531,21 @@ public:
 		return true;
 	}
 
-	static bool OptimizeChildren(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-		auto ok = TryOptimize(input, plan) || TryOptimizeIndexJoin(input, plan);
+	static bool OptimizeChildren(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
+	                             optional_ptr<const column_binding_set_t> parent_read_bindings = nullptr) {
+		auto ok = TryOptimize(input, plan, parent_read_bindings) || TryOptimizeIndexJoin(input, plan);
 		// Recursively optimize the children
-		for (auto &child : plan->children) {
-			ok |= OptimizeChildren(input, child);
+		if (plan->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			const auto read_bindings = CollectReadBindings(plan->Cast<LogicalProjection>());
+			for (auto &child : plan->children) {
+				ok |= OptimizeChildren(input, child, &read_bindings);
+			}
+		} else {
+			for (auto &child : plan->children) {
+				ok |= OptimizeChildren(input, child);
+			}
 		}
 		return ok;
-	}
-
-	static column_binding_set_t CollectReadBindings(LogicalProjection &projection) {
-		column_binding_set_t read_bindings;
-		for (auto &expression : projection.expressions) {
-			ExpressionIterator::EnumerateExpression(expression, [&](Expression &child) {
-				if (child.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
-					read_bindings.insert(child.Cast<BoundColumnRefExpression>().Binding());
-				}
-			});
-		}
-		return read_bindings;
 	}
 
 	// Replaces each expression of `projection` that `reader`, the projection above it, does not read with a constant,
@@ -1565,6 +1635,10 @@ public:
 void VSSModule::RegisterScanOptimizer(DatabaseInstance &db) {
 	// Register the optimizer extension
 	OptimizerExtension::Register(db.config, DuckIRScanOptimizer());
+}
+
+void VSSModule::OptimizeScan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	DuckIRScanOptimizer::Optimize(input, plan);
 }
 
 } // namespace duckdb

@@ -146,20 +146,32 @@ static unique_ptr<GlobalTableFunctionState> VSSIndexInfoInitGlobal(ClientContext
 	auto result = make_uniq<VSSIndexInfoGlobalState>();
 	auto &bind_data = input.bind_data->Cast<VSSIndexInfoBindData>();
 
-	// scan the schemas for indexes and collect them
-	auto schemas = Catalog::GetAllSchemas(context);
-	for (auto &schema : schemas) {
-		const auto &catalog_name = schema.get().catalog.GetName();
-		if (bind_data.filter_catalogs && bind_data.catalogs.find(catalog_name) == bind_data.catalogs.end()) {
-			continue;
-		}
-		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
+	const auto collect_schema = [&](SchemaCatalogEntry &schema) {
+		schema.Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &index_entry = entry.Cast<IndexCatalogEntry>();
 			if (index_entry.index_type == VSSIndex::TYPE_NAME) {
 				result->entries.push_back(index_entry);
 			}
 		});
 	};
+
+	if (bind_data.filter_catalogs) {
+		for (const auto &catalog_name : bind_data.catalogs) {
+			auto catalog = Catalog::GetCatalogEntry(context, catalog_name);
+			if (!catalog || !catalog->IsDuckCatalog()) {
+				continue;
+			}
+			for (auto &schema : catalog->GetSchemas(context)) {
+				collect_schema(schema.get());
+			}
+		}
+		return std::move(result);
+	}
+
+	// scan the schemas for indexes and collect them
+	for (auto &schema : Catalog::GetAllSchemas(context)) {
+		collect_schema(schema.get());
+	}
 	return std::move(result);
 }
 

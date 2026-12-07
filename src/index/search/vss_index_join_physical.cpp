@@ -785,6 +785,9 @@ OperatorResultType PhysicalVSSIndexJoin::Execute(ExecutionContext &context, Data
 	// TODO: Bulk search for IVF
 	auto &transaction = DuckTransaction::Get(context.client, table.catalog);
 	while (state.next_input_row < input.size()) {
+		if (context.client.IsInterrupted()) {
+			throw InterruptException();
+		}
 		const auto row = state.next_input_row++;
 		idx_t num_nearest;
 		// The bulk search already happened, and the nearest rows are in state.chunk_nearest[row].

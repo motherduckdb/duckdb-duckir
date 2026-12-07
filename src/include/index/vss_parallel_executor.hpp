@@ -3,6 +3,7 @@
 #include <functional>
 
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "pdx/common.hpp"
@@ -21,6 +22,9 @@ public:
 	}
 
 	void ParallelFor(size_t n, const std::function<void(size_t, size_t, size_t)> &fn) override {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		if (n == 0) {
 			return;
 		}
@@ -32,8 +36,8 @@ public:
 		TaskExecutor executor(context);
 		try {
 			for (idx_t worker = 0; worker < num_tasks; worker++) {
-				executor.ScheduleTask(
-				    make_uniq<RangeTask>(executor, fn, n * worker / num_tasks, n * (worker + 1) / num_tasks, worker));
+				executor.ScheduleTask(make_uniq<RangeTask>(executor, context, fn, n * worker / num_tasks,
+				                                           n * (worker + 1) / num_tasks, worker));
 			}
 		} catch (std::exception &ex) {
 			executor.PushError(ErrorData(ex));
@@ -47,12 +51,15 @@ private:
 	// Holds references only: DuckDB may destroy a task after WorkOnTasks returns.
 	class RangeTask final : public BaseExecutorTask {
 	public:
-		RangeTask(TaskExecutor &executor, const std::function<void(size_t, size_t, size_t)> &fn, const idx_t begin,
-		          const idx_t end, const idx_t worker)
-		    : BaseExecutorTask(executor), fn(fn), begin(begin), end(end), worker(worker) {
+		RangeTask(TaskExecutor &executor, ClientContext &context, const std::function<void(size_t, size_t, size_t)> &fn,
+		          const idx_t begin, const idx_t end, const idx_t worker)
+		    : BaseExecutorTask(executor), context(context), fn(fn), begin(begin), end(end), worker(worker) {
 		}
 
 		void ExecuteTask() override {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			fn(begin, end, worker);
 		}
 
@@ -61,6 +68,7 @@ private:
 		}
 
 	private:
+		ClientContext &context;
 		const std::function<void(size_t, size_t, size_t)> &fn;
 		const idx_t begin;
 		const idx_t end;

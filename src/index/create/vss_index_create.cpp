@@ -101,6 +101,9 @@ static void FlushRowGroup(CreateVSSIndexGlobalSinkState &g_sink, CreateVSSIndexL
 	}
 	g_sink.global_index->Cast<VSSIndex>().ReserveTableScanMetadata(l_sink.row_group.count);
 	if (l_sink.row_group_embeddings_count > 0) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		DuckDBParallelExecutor executor(context, g_sink.default_threads_per_build);
 		g_sink.global_index->Cast<VSSIndex>().SetUpIndexForRowGroup(
 		    l_sink.row_group_row_ids.data(), reinterpret_cast<float *>(l_sink.row_group_embeddings.GetDataMutable()),

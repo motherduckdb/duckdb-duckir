@@ -290,10 +290,13 @@ class PhysicalFilteredScanSearchIterationTask : public ExecutorTask {
 public:
 	PhysicalFilteredScanSearchIterationTask(shared_ptr<Event> event_p, ClientContext &context,
 	                                        PDX::IIterativeSearch &search_cursor_p, const PhysicalOperator &op_p)
-	    : ExecutorTask(context, std::move(event_p), op_p), search_cursor(search_cursor_p) {
+	    : ExecutorTask(context, std::move(event_p), op_p), client_context(context), search_cursor(search_cursor_p) {
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
+		if (client_context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		search_cursor.Next(
 		    PhysicalFilteredScanGlobalSinkState::PARTITIONS_TO_PROBE_PER_ROW_GROUP_PER_FOLLOW_UP_ITERATION);
 		event->FinishTask();
@@ -305,6 +308,7 @@ public:
 	}
 
 private:
+	const ClientContext &client_context;
 	PDX::IIterativeSearch &search_cursor;
 };
 
@@ -349,6 +353,9 @@ public:
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
+		if (g_sink.context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		auto &late_passing_rowids = g_sink.late_passing_rowids[row_group_idx];
 		auto search_cursor = BeginSearchForStagedRowGroup(*g_sink.index, g_sink, row_group_idx, late_passing_rowids);
 		// The search keeps its own copy of the filter.
