@@ -14,6 +14,8 @@ namespace duckdb {
 
 struct VSSSyncIndexBindData : public TableFunctionData {
 	string index_name;
+	//! Only this catalog is searched for the index. Without the `catalog` argument every catalog is.
+	string catalog;
 };
 
 struct VSSSyncIndexGlobalState : public GlobalTableFunctionState {
@@ -24,6 +26,10 @@ static unique_ptr<FunctionData> VSSSyncIndexBind(ClientContext &context, TableFu
                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<VSSSyncIndexBindData>();
 	result->index_name = input.inputs[0].GetValue<string>();
+	const auto &catalog = input.named_parameters.at("catalog");
+	if (!catalog.IsNull()) {
+		result->catalog = catalog.GetValue<string>();
+	}
 	names.emplace_back("index_name");
 	return_types.push_back(LogicalType::VARCHAR);
 	names.emplace_back("had_unindexed_rows");
@@ -37,9 +43,11 @@ static unique_ptr<GlobalTableFunctionState> VSSSyncIndexInitGlobal(ClientContext
 }
 
 static unique_ptr<VSSSearchGuard> FindVSSIndex(ClientContext &context, const string &index_name,
-                                               optional_ptr<DataTable> &table) {
+                                               const string &catalog, optional_ptr<DataTable> &table) {
 	optional_ptr<IndexCatalogEntry> index_entry;
-	for (auto &schema : Catalog::GetAllSchemas(context)) {
+	auto schemas = catalog.empty() ? Catalog::GetAllSchemas(context)
+	                               : Catalog::GetCatalog(context, Identifier(catalog)).GetSchemas(context);
+	for (auto &schema : schemas) {
 		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &candidate = entry.Cast<IndexCatalogEntry>();
 			if (candidate.index_type == VSSIndex::TYPE_NAME && candidate.name == index_name) {
@@ -77,7 +85,7 @@ static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data
 	}
 	auto &bind_data = data_p.bind_data->Cast<VSSSyncIndexBindData>();
 	optional_ptr<DataTable> table;
-	auto guard = FindVSSIndex(context, bind_data.index_name, table);
+	auto guard = FindVSSIndex(context, bind_data.index_name, bind_data.catalog, table);
 	auto &index = guard->index;
 	const bool had_unindexed_rows = index.HasUnindexedRows();
 	// SyncWithTable takes the search lock exclusively, as a checkpoint does to serialize the index.
@@ -92,6 +100,8 @@ static void VSSSyncIndexExecute(ClientContext &context, TableFunctionInput &data
 void VSSModule::RegisterSyncIndex(ExtensionLoader &loader) {
 	TableFunction sync_function("duckir_vss_sync_index", {LogicalType::VARCHAR}, VSSSyncIndexExecute, VSSSyncIndexBind,
 	                            VSSSyncIndexInitGlobal);
+	// A host that attaches databases for several sessions syncs only an index in the session's own
+	sync_function.GetSignature().AddKeywordOnly("catalog", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	loader.RegisterFunction(sync_function);
 }
 

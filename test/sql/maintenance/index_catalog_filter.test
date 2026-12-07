@@ -1,0 +1,58 @@
+# name: test/sql/maintenance/index_catalog_filter.test
+# description: The catalogs argument of duckir_vss_index_info and the catalog argument of duckir_vss_sync_index restrict them to those catalogs.
+# group: [maintenance]
+
+require duckir
+
+statement ok
+ATTACH ':memory:' AS a;
+
+statement ok
+ATTACH ':memory:' AS b;
+
+statement ok
+ATTACH ':memory:' AS c;
+
+statement ok
+CREATE TABLE a.t (id INTEGER, emb FLOAT[3]);
+
+statement ok
+CREATE TABLE b.t (id INTEGER, emb FLOAT[3]);
+
+statement ok
+INSERT INTO a.t VALUES (1, [1, 0, 0]);
+
+statement ok
+INSERT INTO b.t VALUES (1, [0, 1, 0]);
+
+statement ok
+CREATE INDEX t_idx ON a.t USING DUCKIR_VSS (emb);
+
+statement ok
+CREATE INDEX t_idx ON b.t USING DUCKIR_VSS (emb);
+
+query I
+SELECT catalog_name FROM duckir_vss_index_info() ORDER BY ALL;
+----
+a
+b
+
+query I
+SELECT catalog_name FROM duckir_vss_index_info(catalogs := ['b']);
+----
+b
+
+query I
+SELECT count(*) FROM duckir_vss_index_info(catalogs := []);
+----
+0
+
+query I
+SELECT index_name FROM duckir_vss_sync_index('t_idx', catalog := 'a');
+----
+t_idx
+
+statement error
+SELECT * FROM duckir_vss_sync_index('t_idx', catalog := 'c');
+----
+DuckIR VSS index 't_idx' not found

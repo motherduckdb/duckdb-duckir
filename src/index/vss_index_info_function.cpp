@@ -110,13 +110,29 @@ static const IndexInfoColumn INDEX_INFO_COLUMNS[] = {
      }},
 };
 
+struct VSSIndexInfoBindData : public TableFunctionData {
+	//! Only the indexes in these catalogs are listed. Without the `catalogs` argument every catalog is.
+	bool filter_catalogs = false;
+	identifier_set_t catalogs;
+};
+
 static unique_ptr<FunctionData> VSSIndexInfoBind(ClientContext &context, TableFunctionBindInput &input,
                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	for (const auto &col : INDEX_INFO_COLUMNS) {
 		names.emplace_back(col.name);
 		return_types.push_back(col.type);
 	}
-	return nullptr;
+	auto result = make_uniq<VSSIndexInfoBindData>();
+	const auto &catalogs = input.named_parameters.at("catalogs");
+	if (!catalogs.IsNull()) {
+		result->filter_catalogs = true;
+		for (const auto &catalog : ListValue::GetChildren(catalogs)) {
+			if (!catalog.IsNull()) {
+				result->catalogs.insert(Identifier(catalog.GetValue<string>()));
+			}
+		}
+	}
+	return std::move(result);
 }
 
 struct VSSIndexInfoGlobalState : public GlobalTableFunctionState {
@@ -127,10 +143,15 @@ struct VSSIndexInfoGlobalState : public GlobalTableFunctionState {
 static unique_ptr<GlobalTableFunctionState> VSSIndexInfoInitGlobal(ClientContext &context,
                                                                    TableFunctionInitInput &input) {
 	auto result = make_uniq<VSSIndexInfoGlobalState>();
+	auto &bind_data = input.bind_data->Cast<VSSIndexInfoBindData>();
 
-	// scan all the schemas for indexes and collect them
+	// scan the schemas for indexes and collect them
 	auto schemas = Catalog::GetAllSchemas(context);
 	for (auto &schema : schemas) {
+		const auto &catalog_name = schema.get().catalog.GetName();
+		if (bind_data.filter_catalogs && bind_data.catalogs.find(catalog_name) == bind_data.catalogs.end()) {
+			continue;
+		}
 		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
 			auto &index_entry = entry.Cast<IndexCatalogEntry>();
 			if (index_entry.index_type == VSSIndex::TYPE_NAME) {
@@ -188,6 +209,9 @@ static void VSSIndexInfoExecute(ClientContext &context, TableFunctionInput &data
 void VSSModule::RegisterIndexInfo(ExtensionLoader &loader) {
 	TableFunction info_function("duckir_vss_index_info", {}, VSSIndexInfoExecute, VSSIndexInfoBind,
 	                            VSSIndexInfoInitGlobal);
+	// A host that attaches databases for several sessions lists only a session's own
+	info_function.GetSignature().AddKeywordOnly("catalogs", LogicalType::LIST(LogicalType::VARCHAR),
+	                                            Value(LogicalType::LIST(LogicalType::VARCHAR)));
 	loader.RegisterFunction(info_function);
 }
 
