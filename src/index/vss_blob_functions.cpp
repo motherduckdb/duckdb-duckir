@@ -6,6 +6,7 @@
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
@@ -144,8 +145,45 @@ struct BlobDistanceBindData : public FunctionData {
 	}
 };
 
+static const char *OperatorListFallback(const Identifier &func_name) {
+	if (func_name == "<=>") {
+		return "list_cosine_distance";
+	}
+	if (func_name == "<->") {
+		return "list_distance";
+	}
+	return nullptr;
+}
+
+static bool TryResolveOperatorStringLiteral(ResolveScalarFunctionTypesInput &input, idx_t blob_arg) {
+	auto &bound_function = input.GetBoundFunction();
+	if (!OperatorListFallback(bound_function.GetName()) ||
+	    input.GetArgumentType(blob_arg).id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	const auto list_type = LogicalType::LIST(LogicalType::FLOAT);
+	bound_function.GetArguments()[0] = list_type;
+	bound_function.GetArguments()[1] = list_type;
+	return true;
+}
+
+static unique_ptr<Expression> OperatorStringLiteralBindExpression(FunctionBindExpressionInput &input) {
+	if (input.bound_function.GetArguments()[0].id() != LogicalTypeId::LIST) {
+		return nullptr;
+	}
+	const char *target = OperatorListFallback(input.bound_function.GetName());
+	if (!target) {
+		return nullptr;
+	}
+	FunctionBinder binder(input.context);
+	return binder.BindScalarFunction(DEFAULT_SCHEMA, target, std::move(input.children), false);
+}
+
 // Resolve types for (BLOB, ARRAY) - blob is arg 0, array is arg 1
 static void BlobArrayDistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
+	if (TryResolveOperatorStringLiteral(input, 0)) {
+		return;
+	}
 	auto &bound_function = input.GetBoundFunction();
 	auto &array_type = input.GetArgumentType(1);
 	if (array_type.id() != LogicalTypeId::ARRAY) {
@@ -158,11 +196,18 @@ static void BlobArrayDistanceResolveTypes(ResolveScalarFunctionTypesInput &input
 
 // Bind for (BLOB, ARRAY) - blob is arg 0, array is arg 1
 static unique_ptr<FunctionData> BlobArrayDistanceBind(BindScalarFunctionInput &input) {
-	return make_uniq<BlobDistanceBindData>(ArrayType::GetSize(input.GetBoundFunction().GetArguments()[1]));
+	const auto &arg_type = input.GetBoundFunction().GetArguments()[1];
+	if (arg_type.id() != LogicalTypeId::ARRAY) {
+		return nullptr;
+	}
+	return make_uniq<BlobDistanceBindData>(ArrayType::GetSize(arg_type));
 }
 
 // Resolve types for (ARRAY, BLOB) - array is arg 0, blob is arg 1
 static void ArrayBlobDistanceResolveTypes(ResolveScalarFunctionTypesInput &input) {
+	if (TryResolveOperatorStringLiteral(input, 1)) {
+		return;
+	}
 	auto &bound_function = input.GetBoundFunction();
 	auto &array_type = input.GetArgumentType(0);
 	if (array_type.id() != LogicalTypeId::ARRAY) {
@@ -174,7 +219,11 @@ static void ArrayBlobDistanceResolveTypes(ResolveScalarFunctionTypesInput &input
 
 // Bind for (ARRAY, BLOB) - array is arg 0, blob is arg 1
 static unique_ptr<FunctionData> ArrayBlobDistanceBind(BindScalarFunctionInput &input) {
-	return make_uniq<BlobDistanceBindData>(ArrayType::GetSize(input.GetBoundFunction().GetArguments()[0]));
+	const auto &arg_type = input.GetBoundFunction().GetArguments()[0];
+	if (arg_type.id() != LogicalTypeId::ARRAY) {
+		return nullptr;
+	}
+	return make_uniq<BlobDistanceBindData>(ArrayType::GetSize(arg_type));
 }
 
 // Execute: (BLOB, ARRAY<FLOAT>[N]) → FLOAT
@@ -312,6 +361,9 @@ static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier 
 	ScalarFunction blob_array(func_name, {LogicalType::BLOB, array_type}, LogicalType::FLOAT,
 	                          BlobArrayDistanceExecute<OP>, BlobArrayDistanceBind);
 	blob_array.SetResolveTypesCallback(BlobArrayDistanceResolveTypes);
+	if (OperatorListFallback(func_name)) {
+		blob_array.SetBindExpressionCallback(OperatorStringLiteralBindExpression);
+	}
 	blob_array.SetFallible();
 	loader.AddFunctionOverload(blob_array);
 
@@ -319,6 +371,9 @@ static void RegisterDistanceOverloads(ExtensionLoader &loader, const Identifier 
 	ScalarFunction array_blob(func_name, {array_type, LogicalType::BLOB}, LogicalType::FLOAT,
 	                          ArrayBlobDistanceExecute<OP>, ArrayBlobDistanceBind);
 	array_blob.SetResolveTypesCallback(ArrayBlobDistanceResolveTypes);
+	if (OperatorListFallback(func_name)) {
+		array_blob.SetBindExpressionCallback(OperatorStringLiteralBindExpression);
+	}
 	array_blob.SetFallible();
 	loader.AddFunctionOverload(array_blob);
 }

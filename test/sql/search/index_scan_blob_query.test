@@ -61,7 +61,9 @@ SELECT bool_and(
     AND array_cosine_distance(duckir_vss_encode_query('[1.0, 0.5, -2.0]'), emb) = array_cosine_distance('[1.0, 0.5, -2.0]'::FLOAT[3], emb)
     AND array_cosine_distance(emb, duckir_vss_encode_query('[1.0, 0.5, -2.0]')) = array_cosine_distance(emb, '[1.0, 0.5, -2.0]'::FLOAT[3])
     AND (duckir_vss_encode_query('[1.0, 0.5, -2.0]') <-> emb) = ('[1.0, 0.5, -2.0]'::FLOAT[3] <-> emb)
-    AND (emb <=> duckir_vss_encode_query('[1.0, 0.5, -2.0]')) = (emb <=> '[1.0, 0.5, -2.0]'::FLOAT[3]))
+    AND (emb <=> duckir_vss_encode_query('[1.0, 0.5, -2.0]')) = (emb <=> '[1.0, 0.5, -2.0]'::FLOAT[3])
+    AND (emb <=> '[1.0, 0.5, -2.0]') = (emb <=> '[1.0, 0.5, -2.0]'::FLOAT[3])
+    AND ('[1.0, 0.5, -2.0]' <-> emb) = ('[1.0, 0.5, -2.0]'::FLOAT[3] <-> emb))
 FROM t1;
 ----
 true
