@@ -8,6 +8,7 @@
 #include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/table_io_manager.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction_data.hpp"
 #include "pdx/common.hpp"
@@ -274,6 +275,40 @@ VSSRowRange VSSIndex::GetRowGroupRange(const idx_t row_group_idx) const {
 	});
 }
 
+std::optional<std::vector<size_t>> VSSIndex::GetVisibleRowIds(DuckTransaction &transaction, DataTable &table,
+                                                              const idx_t row_group_idx) const {
+	// Sync can include commits newer than this snapshot. Filtering only at Fetch would let an invisible row
+	// displace a visible neighbor, even with every cluster probed.
+	if (transaction.IsReadOnly() &&
+	    transaction.GetSnapshotView().Sees(transaction.GetTransactionManager().GetLastCommit())) {
+		return std::nullopt;
+	}
+	const auto range = GetRowGroupRange(row_group_idx);
+	const auto count = static_cast<idx_t>(range.end - range.start);
+	auto groups = table.GetRowGroupCollection()->GetRowGroups();
+	auto node = groups->GetSegment(static_cast<idx_t>(range.start));
+	// A checkpoint can merge row groups. Never apply a selection at the wrong offset.
+	if (node->GetRowStart() != static_cast<idx_t>(range.start) || node->GetCount() < count) {
+		throw TransactionException("Row group changed during DuckIR search, retry the query");
+	}
+	auto &group = node->GetNode();
+	const auto visible = group.GetVisibleRowCount(transaction, 0, count);
+	if (visible == count) {
+		return std::nullopt;
+	}
+	std::vector<size_t> rows;
+	rows.reserve(visible);
+	SelectionVector sel(STANDARD_VECTOR_SIZE);
+	for (idx_t offset = 0; offset < count; offset += STANDARD_VECTOR_SIZE) {
+		const auto size = MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - offset);
+		const auto selected = group.GetSelVector(ScanOptions(transaction), offset / STANDARD_VECTOR_SIZE, sel, size);
+		for (idx_t i = 0; i < selected; i++) {
+			rows.push_back(static_cast<size_t>(range.start) + offset + (selected == size ? i : sel.get_index(i)));
+		}
+	}
+	return rows;
+}
+
 void VSSIndex::AppendRows(const idx_t row_group_idx, const row_t *const row_ids, float *const transformed_embeddings,
                           const idx_t count, PDX::ParallelExecutor *const executor) {
 	DispatchWrapper([&](auto &wrapper) {
@@ -315,8 +350,7 @@ idx_t VSSIndex::FetchRows(DataTable &table, const std::vector<VSSRowRange> &rang
                           std::vector<idx_t> &rows_returned, row_t *const row_ids, const bool rotate,
                           PDX::ParallelExecutor *const executor, const idx_t max_rows, const bool all_committed) {
 	rows_returned.assign(ranges.size(), 0);
-	// Scans every committed row, whatever the calling transaction's snapshot. The mirror
-	// holds the committed state, and rows a query must not see are dropped when it fetches its results.
+	// The mirror holds committed rows. Searches apply the reader's snapshot before ranking.
 	const TransactionData committed(
 	    MAX_TRANSACTION_ID, all_committed ? VisibilityBound::AllCommitted()
 	                                      : VisibilityBound::Through(DuckTransactionManager::Get(db).GetLastCommit()));

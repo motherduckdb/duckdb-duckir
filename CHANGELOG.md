@@ -21,7 +21,7 @@ Types of changes:
 
 ### [Unreleased](https://github.com/cwida/DuckIR/compare/v0.2.0...HEAD)
 
--
+- Fixed vector searches returning too few neighbors when a closer row was invisible to the reader [(#122)](https://github.com/cwida/DuckIR/pull/122).
 
 ### [v0.2.0](https://github.com/cwida/DuckIR/compare/v0.1.0...v0.2.0)
 
